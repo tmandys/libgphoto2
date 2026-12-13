@@ -5108,7 +5108,7 @@ camera_sony_capture (Camera *camera, CameraCaptureType type, CameraFilePath *pat
 	uint32_t	newobject = 0;
 	PTPDevicePropDesc	dpd;
 	struct timeval	event_start;
-	int		ret, focus_result = GP_OK;
+	int		ret, focus_found = 0, focus_result = GP_OK;
 
 	memset(&oi,0,sizeof(oi));
 	if (params->deviceinfo.Model && (
@@ -5247,8 +5247,8 @@ camera_sony_capture (Camera *camera, CameraCaptureType type, CameraFilePath *pat
 				if (	(event.Code == PTP_EC_Sony_DevicePropChanged) &&
 					(event.Param1 == PTP_DPC_SONY_FocusFound)
 				) {
-					GP_LOG_D ("SONY FocusFound change received, 0xd213... ending press");
-					break;
+					/* The event only says the property changed; refresh it below. */
+					GP_LOG_D ("SONY FocusFound change received, refreshing status");
 				}
 				if (event.Code == PTP_EC_Sony_ObjectAdded) {
 					newobject = event.Param1;
@@ -5274,9 +5274,15 @@ camera_sony_capture (Camera *camera, CameraCaptureType type, CameraFilePath *pat
 			/* if prop 0xd213 = 2 or 3 (for rx0), the focus seems to be achieved */
 			if (dpd.CurrentValue.u8 == 2 || dpd.CurrentValue.u8 == 3) {
 				GP_LOG_D ("SONY Property change seen, 0xd213... ending press");
+				focus_found = 1;
 				break;
 			}
 		} while (time_since (event_start) < 1000);
+		if (!focus_found && !newobject) {
+			GP_LOG_E ("Sony autofocus did not complete before capture");
+			focus_result = GP_ERROR;
+			goto sony_release_shutter;
+		}
 	}
 
 sony_release_shutter:
@@ -5310,11 +5316,10 @@ sony_half_release_shutter:
 	do {
 		/* break if we got it from above focus wait already for some reason, seen on A6000 */
 		if (newobject) break;
-#if 1
-		/* needed on older cameras like the a58, check for events ... */
-		/* This would be unsafe if we get an out-of-order event with no objects present, but
-		 * we drained all events above */
-		C_PTP (ptp_check_event_queue (params));
+		/* Wait for a USB interrupt before the fallback property refresh.  Using
+		 * only the local event queue made this loop repeatedly fetch every Sony
+		 * property descriptor while no image was available. */
+		C_PTP (ptp_check_event (params));
 		if (ptp_get_one_event(params, &event)) {
 			GP_LOG_D ("during wait for image event.code=%04x Param1=%08x", event.Code, event.Param1);
 			if (event.Code == PTP_EC_Sony_ObjectAdded) {
@@ -5323,8 +5328,9 @@ sony_half_release_shutter:
 				break;
 			}
 		}
-#endif
 
+		/* Event delivery is not reliable on all Sony bodies, so refresh the
+		 * ObjectInMemory fallback after each bounded event wait. */
 		C_PTP (ptp_sony_getalldevicepropdesc (params)); /* avoid caching */
 		C_PTP (ptp_generic_getdevicepropdesc (params, PTP_DPC_SONY_ObjectInMemory, &dpd));
 		GP_LOG_D ("DEBUG== 0xd215 after capture = %d", dpd.CurrentValue.u16);
