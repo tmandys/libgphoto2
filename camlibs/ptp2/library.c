@@ -5098,17 +5098,151 @@ camera_canon_capture (Camera *camera, CameraCaptureType type, CameraFilePath *pa
 	}
 }
 
+/* This is currently the capture method used by the Sony Alpha to focus and shoot.
+ */
+static int
+camera_sony_alpha_focus_and_capture (Camera *camera, GPContext *context, uint32_t *new_object)
+{
+	PTPParams	*params = &camera->pl->params;
+	PTPPropValue	propval;
+	PTPContainer	event;
+	PTPDevicePropDesc	dpd;
+	struct timeval	event_start;
+	int		ret, focus_found = 0, focus_result = GP_OK;
+
+	/* half-press */
+	propval.u16 = 2;
+	C_PTP (ptp_sony_setdevicecontrolvalueb (params, PTP_DPC_SONY_ShutterHalfRelease, &propval, PTP_DTC_UINT16));
+
+	/* full-press */
+	propval.u16 = 2;
+	ret = ptp_sony_setdevicecontrolvalueb (params, PTP_DPC_SONY_ShutterRelease, &propval, PTP_DTC_UINT16);
+	if (ret != PTP_RC_OK) {
+		GP_LOG_E ("Failed to Full press before capture: %s (0x%04x)",
+			ptp_strerror (ret, params->deviceinfo.VendorExtensionID), ret);
+		focus_result = translate_ptp_result (ret);
+		goto sony_half_release_shutter;
+	}
+
+	/* Check if we are in manual focus to skip the wait for focus */
+	ret = ptp_generic_getdevicepropdesc (params, PTP_DPC_FocusMode, &dpd);
+	if (ret != PTP_RC_OK) {
+		GP_LOG_E ("Failed to read Sony focus mode before capture: %s (0x%04x)",
+			ptp_strerror (ret, params->deviceinfo.VendorExtensionID), ret);
+		focus_result = translate_ptp_result (ret);
+		goto sony_release_shutter;
+	}
+	focus_found = dpd.CurrentValue.u16 == 1;   /* 1 is Manual */
+	ptp_free_devicepropdesc (&dpd);
+	if (!focus_found) { /*  Manual .. no need to wait there for focusing */
+
+		/* Now hold down the shutter button for a bit. We probably need to hold it as long as it takes to
+		* get focus, indicated by the 0xD213 property. But hold it for at most 1 second.
+		*
+		* Sony event delivery is not reliable enough to rely on the interrupt alone,
+		* so the fallback refreshes FocusFound. Do not let either operation block
+		* indefinitely while the shutter is held; the cleanup below must still get a
+		* chance to release both shutter stages.
+		*/
+
+		GP_LOG_D ("holding down shutterbutton");
+		event_start = time_now();
+		do {
+			/* needed on older cameras like the a58, check for events ... */
+			ret = ptp_check_event (params);
+			if (ret == PTP_ERROR_TIMEOUT)
+				ret = PTP_RC_OK;
+			if (ret != PTP_RC_OK) {
+				GP_LOG_E ("Sony focus event check failed: %s (0x%04x)",
+					ptp_strerror (ret, params->deviceinfo.VendorExtensionID), ret);
+				focus_result = translate_ptp_result (ret);
+				goto sony_release_shutter;
+			}
+			if (ptp_get_one_event(params, &event)) {
+				GP_LOG_D ("during shutterbutton press event.code=%04x Param1=%08x", event.Code, event.Param1);
+				if (	(event.Code == PTP_EC_Sony_DevicePropChanged) &&
+					(event.Param1 == PTP_DPC_SONY_FocusFound)
+				) {
+					/* The event only says the property changed; refresh it below. */
+					GP_LOG_D ("SONY FocusFound change received, refreshing status");
+					if (!new_object) {
+						focus_found = 1;
+						break;
+					}
+				}
+				if (new_object && event.Code == PTP_EC_Sony_ObjectAdded) {
+					*new_object = event.Param1;
+					GP_LOG_D ("SONY ObjectAdded received, ending wait");
+					break;
+				}
+			}
+
+			/* Alternative code in case we miss the event. */
+			ret = ptp_sony_getalldevicepropdesc (params); /* avoid caching */
+			if (ret != PTP_RC_OK) {
+				focus_result = translate_ptp_result (ret);
+				goto sony_release_shutter;
+			}
+			ret = ptp_generic_getdevicepropdesc (params, PTP_DPC_SONY_FocusFound, &dpd);
+			if (ret != PTP_RC_OK) {
+				GP_LOG_E ("Failed to read Sony focus status: %s (0x%04x)",
+					ptp_strerror (ret, params->deviceinfo.VendorExtensionID), ret);
+				focus_result = translate_ptp_result (ret);
+				goto sony_release_shutter;
+			}
+			GP_LOG_D ("DEBUG== 0xd213 after shutter press = %d", dpd.CurrentValue.u8);
+			/* if prop 0xd213 = 2 or 3 (for rx0), the focus seems to be achieved */
+			focus_found = (dpd.CurrentValue.u8 == 2 || dpd.CurrentValue.u8 == 3);
+			ptp_free_devicepropdesc (&dpd);
+			if (focus_found) {
+				GP_LOG_D ("SONY Property change seen, 0xd214... ending press");
+				break;
+			}
+		} while (time_since (event_start) < 1000);
+		if (!focus_found && (!new_object || *new_object == 0)) {
+			GP_LOG_E ("Sony autofocus did not complete before capture");
+            gp_context_error(context, _("Sony autofocus did not complete before capture."));
+            focus_result = GP_ERROR_CAMERA_ERROR;
+			goto sony_release_shutter;
+		}
+	}
+
+sony_release_shutter:
+	GP_LOG_D ("releasing shutterbutton");
+
+	/* release full-press */
+	propval.u16 = 1;
+	ret = ptp_sony_setdevicecontrolvalueb (params, PTP_DPC_SONY_ShutterRelease, &propval, PTP_DTC_UINT16);
+	if (ret != PTP_RC_OK) {
+		GP_LOG_E ("Sony full-press release failed: %s (0x%04x)",
+			ptp_strerror (ret, params->deviceinfo.VendorExtensionID), ret);
+		if (focus_result == GP_OK)
+			focus_result = translate_ptp_result (ret);
+	}
+
+sony_half_release_shutter:
+	/* release half-press */
+	propval.u16 = 1;
+	ret = ptp_sony_setdevicecontrolvalueb (params, PTP_DPC_SONY_ShutterHalfRelease, &propval, PTP_DTC_UINT16);
+	if (ret != PTP_RC_OK) {
+		GP_LOG_E ("Sony half-press release failed: %s (0x%04x)",
+			ptp_strerror (ret, params->deviceinfo.VendorExtensionID), ret);
+		if (focus_result == GP_OK)
+			focus_result = translate_ptp_result (ret);
+	}
+	return focus_result;
+}
+
 static int
 camera_sony_capture (Camera *camera, CameraCaptureType type, CameraFilePath *path, GPContext *context)
 {
 	PTPParams	*params = &camera->pl->params;
-	PTPPropValue	propval;
 	PTPContainer	event;
 	PTPObjectInfo	oi;
 	uint32_t	newobject = 0;
 	PTPDevicePropDesc	dpd;
 	struct timeval	event_start;
-	int		ret, focus_found = 0, focus_result = GP_OK;
+	int		ret;
 
 	memset(&oi,0,sizeof(oi));
 	if (params->deviceinfo.Model && (
@@ -5160,6 +5294,7 @@ camera_sony_capture (Camera *camera, CameraCaptureType type, CameraFilePath *pat
 		if (dpd.CurrentValue.u8 == 0x13) {
 			GP_LOG_D ("expecting raw+jpeg capture");
 		}
+		ptp_free_devicepropdesc (&dpd);
 	}
 
 	/* Clean RAM memory. Image may remain in memory when something went wrong during previous capture.camera,
@@ -5168,15 +5303,17 @@ camera_sony_capture (Camera *camera, CameraCaptureType type, CameraFilePath *pat
 	we will get images from history. Camera on-off does not delete RAM. Just USB reconnection helps.
 	*/
 	do {
+		uint16_t value;
 		C_PTP (ptp_sony_getalldevicepropdesc (params)); /* avoid caching */
 		C_PTP (ptp_generic_getdevicepropdesc (params, PTP_DPC_SONY_ObjectInMemory, &dpd));
-		GP_LOG_D ("DEBUG== 0xd215 before capture = %d", dpd.CurrentValue.u16);
-
-		if (dpd.CurrentValue.u16 >= 0x8000) {
+		value = dpd.CurrentValue.u16;
+		GP_LOG_D ("DEBUG== 0xd215 before capture = %d", value);
+		ptp_free_devicepropdesc (&dpd);
+		if (value >= 0x8000) {
 
 			uint32_t objecthandle = 0xffffc001;
-			if (dpd.CurrentValue.u16 == 0x8001) {
-				GP_LOG_D ("SONY ObjectInMemory 0x%x seen, cleaning RAM", dpd.CurrentValue.u16);
+			if (value == 0x8001) {
+				GP_LOG_D ("SONY ObjectInMemory 0x%x seen, cleaning RAM", value);
 				C_PTP (ptp_getobjectinfo (params, objecthandle, &oi));
 				log_objectinfo(params, &oi);
 				ptp_free_objectinfo(&oi);
@@ -5185,7 +5322,7 @@ camera_sony_capture (Camera *camera, CameraCaptureType type, CameraFilePath *pat
 				C_PTP (ptp_getobject(params, objecthandle, &ximage));
 				free (ximage);
 			} else {
-				GP_LOG_D ("SONY ObjectInMemory 0x%x seen, unknown type to clean it", dpd.CurrentValue.u16);
+				GP_LOG_D ("SONY ObjectInMemory 0x%x seen, unknown type to clean it", value);
 				/* TODO: might be there also other object (preview, ...) object reported this way ? */
 				break;
 			}
@@ -5194,126 +5331,14 @@ camera_sony_capture (Camera *camera, CameraCaptureType type, CameraFilePath *pat
 		}
 	} while (TRUE);
 
-	/* half-press */
-	propval.u16 = 2;
-	C_PTP (ptp_sony_setdevicecontrolvalueb (params, PTP_DPC_SONY_ShutterHalfRelease, &propval, PTP_DTC_UINT16));
-
-	/* full-press */
-	propval.u16 = 2;
-	ret = ptp_sony_setdevicecontrolvalueb (params, PTP_DPC_SONY_ShutterRelease, &propval, PTP_DTC_UINT16);
-	if (ret != PTP_RC_OK) {
-		GP_LOG_E ("Failed to Full press before capture: %s (0x%04x)",
-			ptp_strerror (ret, params->deviceinfo.VendorExtensionID), ret);
-		focus_result = translate_ptp_result (ret);
-		goto sony_half_release_shutter;
+	ret = camera_sony_alpha_focus_and_capture (camera, context, &newobject);
+	if (ret != GP_OK) {
+		return ret;
 	}
-
-	/* Check if we are in manual focus to skip the wait for focus */
-	ret = ptp_generic_getdevicepropdesc (params, PTP_DPC_FocusMode, &dpd);
-	if (ret != PTP_RC_OK) {
-		GP_LOG_E ("Failed to read Sony focus mode before capture: %s (0x%04x)",
-			ptp_strerror (ret, params->deviceinfo.VendorExtensionID), ret);
-		focus_result = translate_ptp_result (ret);
-		goto sony_release_shutter;
-	}
-	if (dpd.CurrentValue.u16 != 1) { /* 1 is Manual .. no need to wait there for focusing */
-
-		/* Now hold down the shutter button for a bit. We probably need to hold it as long as it takes to
-		* get focus, indicated by the 0xD213 property. But hold it for at most 1 second.
-		*
-		* Sony event delivery is not reliable enough to rely on the interrupt alone,
-		* so the fallback refreshes FocusFound. Do not let either operation block
-		* indefinitely while the shutter is held; the cleanup below must still get a
-		* chance to release both shutter stages.
-		https://github.com/gphoto/gphoto2/issues/133
-		https://github.com/Fireflaker/Sony-Camera-Image-Edge-REPLACEMENT/blob/main/ptp_property_reference.md
-		*/
-
-		GP_LOG_D ("holding down shutterbutton");
-		event_start = time_now();
-		do {
-			/* needed on older cameras like the a58, check for events ... */
-			ret = ptp_check_event (params);
-			if (ret == PTP_ERROR_TIMEOUT)
-				ret = PTP_RC_OK;
-			if (ret != PTP_RC_OK) {
-				GP_LOG_E ("Sony focus event check failed: %s (0x%04x)",
-					ptp_strerror (ret, params->deviceinfo.VendorExtensionID), ret);
-				focus_result = translate_ptp_result (ret);
-				goto sony_release_shutter;
-			}
-			if (ptp_get_one_event(params, &event)) {
-				GP_LOG_D ("during shutterbutton press event.code=%04x Param1=%08x", event.Code, event.Param1);
-				if (	(event.Code == PTP_EC_Sony_DevicePropChanged) &&
-					(event.Param1 == PTP_DPC_SONY_FocusFound)
-				) {
-					/* The event only says the property changed; refresh it below. */
-					GP_LOG_D ("SONY FocusFound change received, refreshing status");
-				}
-				if (event.Code == PTP_EC_Sony_ObjectAdded) {
-					newobject = event.Param1;
-					GP_LOG_D ("SONY ObjectAdded received, ending wait");
-					break;
-				}
-			}
-
-			/* Alternative code in case we miss the event. */
-			ret = ptp_sony_getalldevicepropdesc (params); /* avoid caching */
-			if (ret != PTP_RC_OK) {
-				focus_result = translate_ptp_result (ret);
-				goto sony_release_shutter;
-			}
-			ret = ptp_generic_getdevicepropdesc (params, PTP_DPC_SONY_FocusFound, &dpd);
-			if (ret != PTP_RC_OK) {
-				GP_LOG_E ("Failed to read Sony focus status: %s (0x%04x)",
-					ptp_strerror (ret, params->deviceinfo.VendorExtensionID), ret);
-				focus_result = translate_ptp_result (ret);
-				goto sony_release_shutter;
-			}
-			GP_LOG_D ("DEBUG== 0xd213 after shutter press = %d", dpd.CurrentValue.u8);
-			/* if prop 0xd213 = 2 or 3 (for rx0), the focus seems to be achieved */
-			if (dpd.CurrentValue.u8 == 2 || dpd.CurrentValue.u8 == 3) {
-				GP_LOG_D ("SONY Property change seen, 0xd213... ending press");
-				focus_found = 1;
-				break;
-			}
-		} while (time_since (event_start) < 1000);
-		if (!focus_found && !newobject) {
-			GP_LOG_E ("Sony autofocus did not complete before capture");
-			focus_result = GP_ERROR;
-			goto sony_release_shutter;
-		}
-	}
-
-sony_release_shutter:
-	GP_LOG_D ("releasing shutterbutton");
-
-	/* release full-press */
-	propval.u16 = 1;
-	ret = ptp_sony_setdevicecontrolvalueb (params, PTP_DPC_SONY_ShutterRelease, &propval, PTP_DTC_UINT16);
-	if (ret != PTP_RC_OK) {
-		GP_LOG_E ("Sony full-press release failed: %s (0x%04x)",
-			ptp_strerror (ret, params->deviceinfo.VendorExtensionID), ret);
-		if (focus_result == GP_OK)
-			focus_result = translate_ptp_result (ret);
-	}
-
-sony_half_release_shutter:
-	/* release half-press */
-	propval.u16 = 1;
-	ret = ptp_sony_setdevicecontrolvalueb (params, PTP_DPC_SONY_ShutterHalfRelease, &propval, PTP_DTC_UINT16);
-	if (ret != PTP_RC_OK) {
-		GP_LOG_E ("Sony half-press release failed: %s (0x%04x)",
-			ptp_strerror (ret, params->deviceinfo.VendorExtensionID), ret);
-		if (focus_result == GP_OK)
-			focus_result = translate_ptp_result (ret);
-	}
-	if (focus_result != GP_OK)
-		return focus_result;
-
 	GP_LOG_D ("waiting for image availability");
 	event_start = time_now();
 	do {
+		uint16_t value;
 		/* break if we got it from above focus wait already for some reason, seen on A6000 */
 		if (newobject) break;
 		/* Wait for a USB interrupt before the fallback property refresh.  Using
@@ -5333,15 +5358,17 @@ sony_half_release_shutter:
 		 * ObjectInMemory fallback after each bounded event wait. */
 		C_PTP (ptp_sony_getalldevicepropdesc (params)); /* avoid caching */
 		C_PTP (ptp_generic_getdevicepropdesc (params, PTP_DPC_SONY_ObjectInMemory, &dpd));
-		GP_LOG_D ("DEBUG== 0xd215 after capture = %d", dpd.CurrentValue.u16);
+		value = dpd.CurrentValue.u16;
+		ptp_free_devicepropdesc (&dpd);
+		GP_LOG_D ("DEBUG== 0xd215 after capture = %d", value);
 
 		/* if prop 0xd215 > 0x8000, the object in RAM is available at location 0xffffc001 */
 		/* This variable also turns to 1 , but downloading then will crash the firmware
 		 * we seem to need to wait for 0x8000 */
-		if (dpd.CurrentValue.u16 >= 0x8000) {
-			GP_LOG_D ("SONY ObjectInMemory count change to 0x%x seen, ending wait", dpd.CurrentValue.u16);
+		if (value >= 0x8000) {
+			GP_LOG_D ("SONY ObjectInMemory count change to 0x%x seen, ending wait", value);
 			newobject = 0xffffc001;
-			if (dpd.CurrentValue.u16 == 0x8001) {
+			if (value == 0x8001) {
 				/* Also synthesize a capture complete event, if its just 1 image. */
 				event.Code = PTP_EC_CaptureComplete;
 				event.Nparam = 0;
@@ -6730,67 +6757,8 @@ camera_trigger_capture (Camera *camera, GPContext *context)
 	if (	(params->deviceinfo.VendorExtensionID == PTP_VENDOR_SONY) &&
 		ptp_operation_issupported(params, PTP_OC_SONY_SDIO_ControlDevice)
 	) {
-		PTPPropValue		propval;
-		struct timeval		event_start;
-		PTPContainer		event;
-		PTPDevicePropDesc	dpd;
-
-		/* half-press */
-		propval.u16 = 2;
-		C_PTP (ptp_sony_setdevicecontrolvalueb (params, PTP_DPC_SONY_ShutterHalfRelease, &propval, PTP_DTC_UINT16));
-
-		/* full-press */
-		propval.u16 = 2;
-		C_PTP (ptp_sony_setdevicecontrolvalueb (params, PTP_DPC_SONY_ShutterRelease, &propval, PTP_DTC_UINT16));
-
-		/* Wait for focus only in automatic focus mode */
-		C_PTP (ptp_generic_getdevicepropdesc (params, PTP_DPC_FocusMode, &dpd));
-		if (dpd.CurrentValue.u16 != 1) { /* 1 is Manual .. no need to wait there for focusing */
-			/* Now hold down the shutter button for a bit. We probably need to hold it as long as it takes to
-			* get focus, indicated by the 0xD213 property. But hold it for at most 1 second.
-			*/
-
-			GP_LOG_D ("holding down shutterbutton");
-			event_start = time_now();
-			do {
-				/* needed on older cameras like the a58, check for events ... */
-				C_PTP (ptp_check_event (params));
-				if (ptp_get_one_event(params, &event)) {
-					GP_LOG_D ("during event.code=%04x Param1=%08x", event.Code, event.Param1);
-					if (	(event.Code == PTP_EC_Sony_DevicePropChanged) &&
-						(event.Param1 == PTP_DPC_SONY_FocusFound)
-					) {
-						GP_LOG_D ("SONY FocusFound change received, 0xd213... ending press");
-						break;
-					}
-				}
-
-				/* Alternative code in case we miss the event */
-
-				C_PTP (ptp_sony_getalldevicepropdesc (params)); /* avoid caching */
-				C_PTP (ptp_generic_getdevicepropdesc (params, PTP_DPC_SONY_FocusFound, &dpd));
-				GP_LOG_D ("DEBUG== 0xd213 after shutter press = %d", dpd.CurrentValue.u8);
-				/* if prop 0xd213 = 2 or 3 (for rx0), the focus seems to be achieved */
-				if (dpd.CurrentValue.u8 == 2 || dpd.CurrentValue.u8 == 3) {
-					GP_LOG_D ("SONY Property change seen, 0xd213... ending press");
-					break;
-				}
-			} while (time_since (event_start) < 1000);
-		}
-		ptp_free_devicepropdesc(&dpd);
-		GP_LOG_D ("releasing shutterbutton");
-
-		/* release full-press */
-		propval.u16 = 1;
-		C_PTP (ptp_sony_setdevicecontrolvalueb (params, PTP_DPC_SONY_ShutterRelease, &propval, PTP_DTC_UINT16));
-
-		/* release half-press */
-		propval.u16 = 1;
-		C_PTP (ptp_sony_setdevicecontrolvalueb (params, PTP_DPC_SONY_ShutterHalfRelease, &propval, PTP_DTC_UINT16));
-
-		return GP_OK;
+		return camera_sony_alpha_focus_and_capture (camera, context, NULL);
 	}
-
 	/* Sony QX */
 	if (	(params->deviceinfo.VendorExtensionID == PTP_VENDOR_SONY) &&
 		ptp_operation_issupported(params, PTP_OC_SONY_QX_SetControlDeviceB)
